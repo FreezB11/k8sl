@@ -1,0 +1,46 @@
+# K8s_gpu_test: crash and recover (RTX 3050 6GB)
+
+Redis queue -> 4 GPU worker pods (~1GB VRAM each) -> results. An API submits jobs and runs a
+"reaper" that requeues work lost to a crash, and moves jobs that keep killing workers to a
+dead-letter list.
+
+    api -> redis[jobs] -> worker x4 (matmul on GPU) -> redis[results]
+                 ^                |
+                 +---- reaper ----+  (lost jobs get requeued, max 3 attempts, then "dead")
+
+## 1. Cluster with GPU sharing
+    minikube start --driver=docker --container-runtime=docker --gpus all
+    helm repo add nvdp https://nvidia.github.io/k8s-device-plugin
+    helm upgrade -i nvdp nvdp/nvidia-device-plugin -n nvidia-device-plugin --create-namespace \
+      --set-file config.map.config=k8s/timeslicing-config.yaml
+    kubectl describe node | grep nvidia.com/gpu      # should show 4
+
+## 2. Build and deploy
+    eval $(minikube docker-env)
+    docker build -t gpu-lab-worker ./worker
+    docker build -t gpu-lab-api ./api
+    kubectl apply -f k8s/
+    kubectl get pods -w
+    kubectl port-forward svc/api 8080:8000           # separate terminal
+    chmod +x chaos.sh
+
+VRAM budget: 4 x (900MB cap + ~300MB CUDA context) is about 4.8GB of your 6GB. If pods fail
+at startup with CUDA errors, drop to 3 replicas or VRAM_LIMIT_MB to 700. Check `nvidia-smi`.
+
+## 3. Experiments (use `./chaos.sh watch` in one terminal)
+1. **Happy path:** `./chaos.sh load`, then `results`. Note which worker did what and the peak VRAM.
+2. **Kill a pod mid-job:** `./chaos.sh load` then `./chaos.sh kill`. The Deployment replaces the
+   pod. The job it held is requeued by the reaper after ~15s. Check `results` for attempts=1.
+3. **Hard crash from inside:** `./chaos.sh crash`. Same recovery, but the pod's RESTARTS count goes up.
+4. **Poison job:** `./chaos.sh oom`. The job OOMs a worker, gets requeued, OOMs another, and after
+   3 attempts lands in `./chaos.sh dead`. Without that limit it would crash your pods forever.
+   Watch for CrashLoopBackOff on the pods that died.
+5. **Scale:** `kubectl scale deploy/worker --replicas=6`. Extra pods stay Pending (only 4 virtual
+   GPUs). Raise `replicas` in the time-slicing config to fix it, then notice VRAM is the real limit.
+
+## Known gaps (good stretch goals)
+- A worker that dies between popping a job and registering it in `inflight` loses that job.
+  Fix with an atomic `BLMOVE jobs -> processing`.
+- Redis has no persistence here. Add a PVC and `--appendonly yes`.
+- Add liveness probes, a PodDisruptionBudget, and Prometheus metrics for queue depth.
+- Replace the app-level cap with HAMi or CUDA MPS for enforced per-pod VRAM limits.
